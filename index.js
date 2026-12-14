@@ -228,7 +228,28 @@ export function apply(ctx) {
     'offpeak-queue: pre-step creation interceptor',
   )
   ctx.effect(
-    () => ctx.webServer.register({ kind: 'prefix', path: ROUTE, handler: createHandler({ controller, engine, logger }) }),
+    () =>
+      ctx.webServer.register({
+        kind: 'prefix',
+        path: ROUTE,
+        handler: createHandler({
+          controller,
+          engine,
+          logger,
+          // The harness's own answer to "which authorities are ours": loopback
+          // plus any remote authority a bridge registered at runtime. Read live,
+          // so a bridge that turns on later needs no reload here.
+          trustedHosts: () => {
+            try {
+              const connection = ctx.get('connection')
+              const list = connection?.trustedHosts
+              return Array.isArray(list) ? list : []
+            } catch {
+              return []
+            }
+          },
+        }),
+      }),
     'offpeak-queue: HTTP route',
   )
   ctx.effect(
