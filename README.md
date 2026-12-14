@@ -144,6 +144,7 @@ DSH="/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh"
 - 任务按**创建时**对话所用模型排期，创建后切换模型不改变排期；未识别的模型按 DeepSeek 日历处理。
 - 指令输入名固定为中文 `/闲时任务`（界面语言为英文时菜单标题会本地化，输入名不变）。
 - 任务在来源对话执行，使用该对话的权限预设；无人值守任务建议使用 `approval: never` 的预设，否则可能卡在审批上。
+- 面板的 HTTP 接口（`/dsh-offpeak`）只接受**同源**调用：本机回环，或 DSH `connection.trustedHosts` 里登记的远程域名（例如 Tailscale 桥注册的 `<设备>.<tailnet>.ts.net`）；其他来源一律 403。
 
 ## 开发与测试
 

@@ -1,9 +1,10 @@
 /**
  * HTTP surface of the off-peak queue (`/dsh-offpeak` prefix route, v2).
  *
- * The Host enforces a loopback Host/Origin trust fence before any business
- * logic: only a same-origin page served by this DSH instance may call the
- * route. Bodies are bounded JSON; every reply is JSON with a top-level `ok`.
+ * The Host enforces a same-origin Host/Origin trust fence before any business
+ * logic: only a page served by this DSH instance — on loopback, or on an
+ * authority the harness trusts — may call the route. Bodies are bounded JSON;
+ * every reply is JSON with a top-level `ok`.
  *
  * @module @zayn_/dsh-offpeak-queue/host/routes
  */
@@ -47,14 +48,23 @@ class InvalidJsonError extends Error {
 }
 
 /**
- * Whether a request comes from the local page (same-origin loopback).
- * Mirrors the Host/Origin trust fence the built-in connection service applies:
- * a browser page on this machine is the only caller we accept.
+ * Whether a request comes from a page this DSH instance serves: the local page
+ * (loopback) or a page served on an authority the harness itself trusts.
+ *
+ * The loopback-only version of this check was a second, narrower fence: every
+ * remote caller — a phone on the same tailnet, a TLS-terminating bridge, a
+ * port-forward — answered `403 {"ok":false,"error":"forbidden"}` even though DSH
+ * had already admitted it under `connection.trustedHosts`. That list holds bare
+ * `host[:port]` authorities (exact port, or any port when the port is omitted),
+ * so it is the deployment's answer to "which authorities are ours" and belongs
+ * in this fence instead of a hard-coded loopback literal.
  *
  * @param {import('node:http').IncomingMessage} req - HTTP request.
+ * @param {readonly string[]} [trustedHosts] - non-loopback authorities this
+ *   deployment serves, as the harness `connection.trustedHosts` reports them.
  * @returns {boolean} true when the request may be served.
  */
-export function isTrustedRequest(req) {
+export function isTrustedRequest(req, trustedHosts = []) {
   const host = req.headers.host
   if (typeof host !== 'string') return false
   let hostUrl
@@ -63,17 +73,69 @@ export function isTrustedRequest(req) {
   } catch {
     return false
   }
-  if (!isLoopbackHostname(hostUrl.hostname)) return false
+  if (!isLoopbackHostname(hostUrl.hostname) && !matchesTrustedAuthority(hostUrl, trustedHosts)) return false
   if (req.headers['sec-fetch-site'] === 'cross-site') return false
   const origin = req.headers.origin
   if (origin === undefined) return true
+  return isSameAuthorityOrigin(origin, host)
+}
+
+/**
+ * Whether a parsed Host matches one `trustedHosts` entry. An entry with an
+ * explicit port matches that exact authority; a port-less entry matches the
+ * hostname on any port — the same rule the harness fence applies, so an
+ * authority trusted for `/api` is trusted here too.
+ *
+ * @param {URL} hostUrl - the request Host, parsed under `http:`.
+ * @param {readonly string[]} entries - bare `host[:port]` authorities.
+ * @returns {boolean} true when one entry covers this authority.
+ */
+function matchesTrustedAuthority(hostUrl, entries) {
+  if (!Array.isArray(entries)) return false
+  return entries.some((entry) => {
+    if (typeof entry !== 'string' || entry.length === 0) return false
+    let entryUrl
+    try {
+      entryUrl = new URL(`http://${entry}`)
+    } catch {
+      return false
+    }
+    return entryUrl.port === ''
+      ? entryUrl.hostname === hostUrl.hostname
+      : entryUrl.host === hostUrl.host
+  })
+}
+
+/**
+ * Whether an `Origin` header names the same authority as the Host it was sent
+ * to. The Host is parsed under the Origin's own scheme, so a default port
+ * normalizes consistently on both sides (WHATWG drops `:80`/`:443`, which is why
+ * `http://127.0.0.1:80` and a `127.0.0.1` Host are the same origin).
+ *
+ * @param {string} origin - verbatim `Origin` header value.
+ * @param {string} host - verbatim `Host` header value.
+ * @returns {boolean} true only for the request's own `http(s)` origin.
+ */
+function isSameAuthorityOrigin(origin, host) {
+  let originUrl
   try {
-    const originUrl = new URL(origin)
-    if (!isLoopbackHostname(originUrl.hostname)) return false
-    return normalizedPort(originUrl) === normalizedPort(hostUrl)
+    originUrl = new URL(String(origin))
   } catch {
     return false
   }
+  const scheme = originUrl.protocol === 'https:'
+    ? 'https:'
+    : originUrl.protocol === 'http:'
+      ? 'http:'
+      : undefined
+  if (scheme === undefined) return false
+  let hostUrl
+  try {
+    hostUrl = new URL(`${scheme}//${host}`)
+  } catch {
+    return false
+  }
+  return originUrl.host === hostUrl.host
 }
 
 /**
@@ -87,17 +149,6 @@ function isLoopbackHostname(hostname) {
   const parts = hostname.split('.')
   return parts.length === 4 && parts[0] === '127'
     && parts.every((part) => /^\d{1,3}$/.test(part) && Number(part) <= 255)
-}
-
-/**
- * WHATWG default-port normalization for Host/Origin comparison.
- *
- * @param {URL} url - parsed URL.
- * @returns {string} effective port.
- */
-function normalizedPort(url) {
-  if (url.port !== '') return url.port
-  return url.protocol === 'https:' ? '443' : '80'
 }
 
 /**
@@ -161,11 +212,25 @@ function decodeId(segment) {
 /**
  * Build the prefix-route handler bound to the controller and scheduler.
  *
- * @param {{controller: object, engine: {tickNow: Function}, logger: {warn: Function}}} dependencies - request dependencies.
+ * @param {{controller: object, engine: {tickNow: Function}, logger: {warn: Function},
+ *   trustedHosts?: () => readonly string[]}} dependencies - request dependencies. `trustedHosts` is
+ *   read per request, so an authority registered at runtime (a remote-access bridge adds its own)
+ *   applies without a reload.
  * @returns {(req: import('node:http').IncomingMessage, res: import('node:http').ServerResponse) => Promise<void>} route handler.
  */
 export function createHandler(dependencies) {
-  const { controller, engine, logger } = dependencies
+  const { controller, engine, logger, trustedHosts } = dependencies
+
+  /** The authorities this deployment serves, as the harness reports them right now. */
+  function readTrustedHosts() {
+    if (typeof trustedHosts !== 'function') return []
+    try {
+      const list = trustedHosts()
+      return Array.isArray(list) ? list : []
+    } catch {
+      return []
+    }
+  }
 
   /**
    * Dispatch one trusted request to the controller.
@@ -246,7 +311,7 @@ export function createHandler(dependencies) {
    * @returns {Promise<void>} resolves after the response completed.
    */
   return async function handler(req, res) {
-    if (!isTrustedRequest(req)) {
+    if (!isTrustedRequest(req, readTrustedHosts())) {
       replyJson(res, 403, { ok: false, error: 'forbidden' })
       return
     }

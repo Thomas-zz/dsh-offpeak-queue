@@ -55,7 +55,7 @@ function makeRes() {
  *
  * @returns {{handler: Function, calls: object[], engineCalls: number[]}} fixture.
  */
-function fixture() {
+function fixture(options = {}) {
   const calls = []
   const engineCalls = []
   const controller = {
@@ -110,7 +110,12 @@ function fixture() {
     },
   }
   const logger = { warn() {} }
-  const handler = createHandler({ controller, engine, logger })
+  const handler = createHandler({
+    controller,
+    engine,
+    logger,
+    ...(options.trustedHosts === undefined ? {} : { trustedHosts: options.trustedHosts }),
+  })
   return { handler, calls, engineCalls }
 }
 
@@ -310,4 +315,66 @@ test('controller errors keep their status and message; other errors become 500',
   assert.equal(internal.statusCode, 500)
   assert.equal(internal.json().ok, false)
   assert.match(internal.json().error, /内部错误/)
+})
+
+test('isTrustedRequest takes the deployment authorities it is given', () => {
+  const box = { headers: { host: 'box.example.ts.net', origin: 'https://box.example.ts.net' } }
+  assert.equal(isTrustedRequest(box, ['box.example.ts.net']), true)
+  assert.equal(isTrustedRequest(box, ['other.example.ts.net']), false)
+  // No list supplied keeps the loopback-only behaviour of earlier releases.
+  assert.equal(isTrustedRequest(box), false)
+})
+
+test('an authority the harness trusts is served, not refused as "not loopback"', async () => {
+  const trustedHosts = () => ['phone.example.ts.net']
+  const { handler, calls } = fixture({ trustedHosts })
+  const withOrigin = await request(handler, makeReq({
+    headers: { host: 'phone.example.ts.net', origin: 'https://phone.example.ts.net' },
+  }))
+  assert.equal(withOrigin.statusCode, 200)
+  // A same-origin GET may carry no Origin at all.
+  const noOrigin = await request(handler, makeReq({ headers: { host: 'phone.example.ts.net' } }))
+  assert.equal(noOrigin.statusCode, 200)
+  assert.deepEqual(calls, [['snapshot'], ['snapshot']])
+})
+
+test('a trusted authority does not widen the fence', async () => {
+  const trustedHosts = () => ['phone.example.ts.net']
+  const { handler, calls } = fixture({ trustedHosts })
+  const refused = [
+    { host: 'other.example.ts.net' },
+    { host: 'phone.example.ts.net', origin: 'https://evil.example' },
+    { host: 'phone.example.ts.net', 'sec-fetch-site': 'cross-site' },
+    { host: 'phone.example.ts.net', origin: 'null' },
+    { host: 'phone.example.ts.net', origin: 'not a url' },
+  ]
+  for (const headers of refused) {
+    const res = await request(handler, makeReq({ headers }))
+    assert.equal(res.statusCode, 403, JSON.stringify(headers))
+  }
+  assert.deepEqual(calls, [])
+})
+
+test('trustedHosts entries with a port match that authority exactly', async () => {
+  const trustedHosts = () => ['box.example.ts.net:8443']
+  const { handler } = fixture({ trustedHosts })
+  const exact = await request(handler, makeReq({ headers: { host: 'box.example.ts.net:8443' } }))
+  assert.equal(exact.statusCode, 200)
+  const otherPort = await request(handler, makeReq({ headers: { host: 'box.example.ts.net:9443' } }))
+  assert.equal(otherPort.statusCode, 403)
+  // A port-less Host does not match a port-specific entry.
+  const portless = await request(handler, makeReq({ headers: { host: 'box.example.ts.net' } }))
+  assert.equal(portless.statusCode, 403)
+})
+
+test('a broken trustedHosts reader fails closed, and loopback still works', async () => {
+  const { handler } = fixture({
+    trustedHosts: () => {
+      throw new Error('boom')
+    },
+  })
+  const remote = await request(handler, makeReq({ headers: { host: 'phone.example.ts.net' } }))
+  assert.equal(remote.statusCode, 403)
+  const local = await request(handler, makeReq())
+  assert.equal(local.statusCode, 200)
 })

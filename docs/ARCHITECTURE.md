@@ -155,7 +155,7 @@ not published.
 ## 1. What v2 keeps from v1
 
 - Host/Client bundle structure, sidebar panellist entry `闲时任务` + `main` page id `offpeak`,
-  HTTP prefix route `/dsh-offpeak`, loopback Host/Origin trust fence, bounded JSON bodies.
+  HTTP prefix route `/dsh-offpeak`, same-origin Host/Origin trust fence (loopback plus the authorities the harness `connection.trustedHosts` reports), bounded JSON bodies.
 - Off-peak calendar policy (`host/policy.js`: peak windows, weekends, 2026 holidays, IANA zone,
   `resolvePeriod`, `nextOffpeakStart`) — unchanged.
 - Persisted queue at `$DSH_HOME/offpeak-queue.json` (`DSH_OFFPEAK_DATA_FILE` override), atomic writes,
@@ -349,7 +349,7 @@ amounts; creation cost is ¥0 because creation never calls a model.
     turn interception involved). Its text must not claim a queue position when the task already started.
   - Chinese descriptions; no model-visible changes elsewhere.
 
-## 6. HTTP API v2 (prefix `/dsh-offpeak`, loopback fence as v1)
+## 6. HTTP API v2 (prefix `/dsh-offpeak`, same-origin fence as v1, plus trusted remote authorities)
 
 | Method | Path | Body | Result |
 |---|---|---|---|
